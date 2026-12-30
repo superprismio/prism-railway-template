@@ -357,8 +357,9 @@ export async function createNativePrismSkillHome(
   originalHome: string,
   prismSkills: Awaited<ReturnType<typeof loadRelevantPrismSkills>>,
   metadata?: Record<string, unknown>,
+  scratchDirectory = os.tmpdir(),
 ) {
-  const runtimeHome = await fs.mkdtemp(path.join(os.tmpdir(), 'prism-codex-home-'));
+  const runtimeHome = await fs.mkdtemp(path.join(scratchDirectory, 'prism-codex-home-'));
   try {
     await mirrorDirectoryEntries(originalHome, runtimeHome, new Set(['.agents']));
 

@@ -1,9 +1,9 @@
-import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createJobCleanup, isolateJobProcessGroup } from './process-cleanup.js';
+import { runtimeScratchEnvironment, withRuntimeScratch } from './runtime-scratch.js';
 import { config } from './config.js';
 import { RunBudget, isExecutionProgress, resolveRunBudget } from './run-budget.js';
 import { CapacityAttempt, consumeJsonLines, isExplicitModelCapacity, setupStopCode, terminalModelCapacity, waitForCapacityRetry } from './model-capacity.js';
@@ -933,6 +933,9 @@ export function buildPrompt(
     'Behave like direct Codex chat, not like a fixed retrieval bot.',
     'Keep replies concise unless the user asks for more detail.',
     'Prism memory is optional. Only use it if it materially helps answer the user.',
+    ...(!isReadOnlyUtility ? [
+      'Use the job scratch directory ($TMPDIR in shell, os.tmpdir() in Node.js, or tempfile in Python) for disposable files and tools. Avoid literal /tmp paths. Scratch is removed at the end of the attempt, so publish required artifacts before finishing.',
+    ] : []),
     ...(isReadOnlyUtility
       ? [
           'This is a runtime-enforced read-only utility invocation. Inspect and explain only.',
@@ -1301,7 +1304,13 @@ function emptyResponseFallback(input: CodexRuntimeInput) {
     : 'Codex completed without returning assistant text.';
 }
 
-async function runCodexProcess(input: CodexRuntimeInput, budget: RunBudget, trace: CodexRuntimeResult['trace'], attemptNumber: number) {
+async function runCodexProcess(
+  input: CodexRuntimeInput,
+  budget: RunBudget,
+  trace: CodexRuntimeResult['trace'],
+  attemptNumber: number,
+  scratchDirectory: string,
+) {
   const assertReady = (stage: string) => {
     const message = setupStopCode(budget, Date.now(), input.signal);
     if (!message) return;
@@ -1312,7 +1321,7 @@ async function runCodexProcess(input: CodexRuntimeInput, budget: RunBudget, trac
     throw error;
   };
   assertReady('setup');
-  const outputFile = path.join(os.tmpdir(), `codex-runtime-${randomUUID()}.txt`);
+  const outputFile = path.join(scratchDirectory, 'response.txt');
   const isResume = Boolean(input.codexThreadId);
   const authorityMode = input.authorityMode ?? 'full';
   const prismSkills: LoadedPrismSkills = authorityMode === 'read_only_utility'
@@ -1349,8 +1358,7 @@ async function runCodexProcess(input: CodexRuntimeInput, budget: RunBudget, trac
   const executionWorkspaceRoot = preparedWorkspace.workspacePath;
   const nativeSkillHome = authorityMode === 'read_only_utility'
     ? null
-    : await createNativePrismSkillHome(process.env.HOME || os.homedir(), prismSkills, input.metadata);
-  try {
+    : await createNativePrismSkillHome(process.env.HOME || os.homedir(), prismSkills, input.metadata, scratchDirectory);
   assertReady('native skill preparation');
   const adapterLookupAvailable = Boolean(
     (leasedEnv.COMMUNICATION_ADAPTER_BASE_URL || process.env.COMMUNICATION_ADAPTER_BASE_URL)
@@ -1399,7 +1407,10 @@ async function runCodexProcess(input: CodexRuntimeInput, budget: RunBudget, trac
     throw error;
   }
 
-  const env = buildCodexChildEnvironment(authorityMode, process.env, leasedEnv, githubToken, nativeSkillHome?.path);
+  const env: NodeJS.ProcessEnv = {
+    ...buildCodexChildEnvironment(authorityMode, process.env, leasedEnv, githubToken, nativeSkillHome?.path),
+    ...runtimeScratchEnvironment(scratchDirectory),
+  };
   if (authorityMode === 'full' && typeof input.metadata?.requestCreationContext === 'string') {
     env.PRISM_REQUEST_CREATION_CONTEXT = input.metadata.requestCreationContext;
   }
@@ -1424,19 +1435,19 @@ async function runCodexProcess(input: CodexRuntimeInput, budget: RunBudget, trac
     }
   }
 
-    assertReady('process spawn');
-    return await new Promise<CodexRuntimeResult>((resolve, reject) => {
-      const child = spawn(config.codexBinary, args, {
-      detached: isolateJobProcessGroup,
-      cwd: executionWorkspaceRoot,
-      env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+  assertReady('process spawn');
+  const child = spawn(config.codexBinary, args, {
+    detached: isolateJobProcessGroup,
+    cwd: executionWorkspaceRoot,
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
 
-    const cleanupJob = createJobCleanup(child);
-    // exit precedes close: abandoned descendants may still hold stdio open.
-    child.once('exit', cleanupJob);
+  const cleanupJob = createJobCleanup(child);
+  // exit precedes close: abandoned descendants may still hold stdio open.
+  child.once('exit', cleanupJob);
 
+  return new Promise<CodexRuntimeResult>((resolve, reject) => {
     let stderr = '';
     let stdoutBuffer = '';
     let threadId = input.codexThreadId ?? null;
@@ -1456,7 +1467,6 @@ async function runCodexProcess(input: CodexRuntimeInput, budget: RunBudget, trac
       input.signal?.removeEventListener('abort', cancelRun);
       cleanupJob();
       child.stdin.destroy();
-      void fs.unlink(outputFile).catch(() => undefined);
       recordTrace('run.canceled', 'Codex runtime job was canceled');
       const error = new Error('RUNTIME_JOB_CANCELED') as CodexRuntimeError;
       error.codexThreadId = threadId;
@@ -1583,7 +1593,6 @@ async function runCodexProcess(input: CodexRuntimeInput, budget: RunBudget, trac
       try {
         consumeJsonLines(stdoutBuffer, '', processStdoutLine, true);
         const outputText = await fs.readFile(outputFile, 'utf8').catch(() => '');
-        await fs.unlink(outputFile).catch(() => undefined);
         const responseText = outputText.trim() || lastAgentText.trim();
 
         if (threadId && workflowDelegationPolicy(input)?.allowed) {
@@ -1644,11 +1653,7 @@ async function runCodexProcess(input: CodexRuntimeInput, budget: RunBudget, trac
         reject(error);
       }
     });
-    });
-  } finally {
-    await nativeSkillHome?.cleanup();
-    // The leased child environment is discarded when the process exits.
-  }
+  }).finally(cleanupJob); // Stop writers before removing attempt scratch.
 }
 
 export async function generateCodexCliReply(input: CodexRuntimeInput) {
@@ -1665,7 +1670,7 @@ export async function generateCodexCliReply(input: CodexRuntimeInput) {
   let retryInput = input;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
-      return await runCodexProcess(retryInput, budget, trace, attempt);
+      return await withRuntimeScratch((directory) => runCodexProcess(retryInput, budget, trace, attempt, directory));
     } catch (caught) {
       const error = caught as CodexRuntimeError;
       if (!error.message.startsWith('CODEX_MODEL_CAPACITY:') || !error.safeCapacityReplay || attempt === 3) throw error;

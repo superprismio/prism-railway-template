@@ -31,6 +31,8 @@ async function pollJob(baseUrl: string, jobId: string) {
 test('normalized runtime jobs support discovery, completion, and cancellation', async (t) => {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'prism-runtime-jobs-'));
   const fakeCodex = path.join(tempDir, 'fake-codex.mjs');
+  const scratchRoot = path.join(tempDir, 'scratch');
+  const scratchEntries = () => fs.readdir(scratchRoot);
   const port = 32_000 + Math.floor(Math.random() * 1_000);
   const baseUrl = `http://127.0.0.1:${port}`;
   const repoRoot = path.resolve(process.cwd(), '../..');
@@ -38,12 +40,32 @@ test('normalized runtime jobs support discovery, completion, and cancellation', 
 
   await fs.writeFile(fakeCodex, `#!/usr/bin/env node
 import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 const args = process.argv.slice(2);
 if (args.at(-1) !== '-') throw new Error('PROMPT_NOT_SENTINEL');
 const outputIndex = args.indexOf('-o');
 const outputFile = outputIndex >= 0 ? args[outputIndex + 1] : null;
 let prompt = '';
 for await (const chunk of process.stdin) prompt += chunk;
+const scratch = os.tmpdir();
+for (const key of ['TMPDIR', 'TMP', 'TEMP']) {
+  if (process.env[key] !== scratch) throw new Error(key + '_OUTSIDE_SCRATCH');
+}
+for (const key of ['XDG_CACHE_HOME', 'NPM_CONFIG_CACHE', 'npm_config_cache', 'NODE_COMPILE_CACHE']) {
+  if (!process.env[key]?.startsWith(scratch + path.sep)) throw new Error(key + '_OUTSIDE_SCRATCH');
+}
+if (path.dirname(outputFile) !== scratch) throw new Error('OUTPUT_OUTSIDE_SCRATCH');
+if (!args.includes('read-only') && !process.env.HOME.startsWith(scratch + path.sep)) throw new Error('HOME_OUTSIDE_SCRATCH');
+if (prompt.includes('WAIT_FOR_CANCEL')) {
+  process.once('SIGTERM', async () => {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await fs.mkdir(scratch, { recursive: true });
+    await fs.writeFile(path.join(scratch, 'shutdown.txt'), 'temporary');
+    process.exit(0);
+  });
+}
+await fs.writeFile(path.join(scratch, 'probe.txt'), 'temporary');
 console.log(JSON.stringify({ type: 'thread.started', thread_id: 'fake-thread' }));
 if (prompt.includes('WAIT_FOR_CANCEL')) await new Promise((resolve) => setTimeout(resolve, 30000));
 const response = prompt.includes('AUTHORITY_PROBE')
@@ -73,6 +95,7 @@ console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_messag
       CODEX_IMAGE_GENERATION_ENABLED: 'false',
       CODEX_WORKSPACE_ROOT: repoRoot,
       CODEX_TARGET_WORKSPACE_ROOT: path.join(tempDir, 'workspaces'),
+      CODEX_RUNTIME_SCRATCH_ROOT: scratchRoot,
       CODEX_RUNTIME_TIMEOUT_MS: '60000',
       PRISM_GATEWAY_ENABLED: 'false',
       APP_API_BASE_URL: '',
@@ -218,6 +241,7 @@ console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_messag
   assert.equal(completed.job.status, 'succeeded');
   assert.equal(completed.job.result.responseText, 'NORMALIZED_OK');
   assert.equal(completed.job.result.continuationId, 'fake-thread');
+  assert.deepEqual(await scratchEntries(), []);
 
   const largePrompt = `LARGE_STDIN_PROMPT:${'x'.repeat(256 * 1024)}`;
   const largeAccepted = await fetch(`${baseUrl}/v1/runtime/jobs`, {
@@ -243,19 +267,36 @@ console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_messag
   }).then((response) => response.json()) as { jobId: string };
 
   const runningDeadline = Date.now() + 5_000;
+  let waitingDirectory: string | undefined;
   while (Date.now() < runningDeadline) {
-    const status = await fetch(`${baseUrl}/v1/runtime/jobs/${waiting.jobId}`)
-      .then((response) => response.json()) as { job: { status: string } };
-    if (status.job.status === 'running') break;
+    const entries = await scratchEntries();
+    if (entries.length === 1 &&
+      await fs.access(path.join(scratchRoot, entries[0], 'probe.txt')).then(() => true, () => false)) {
+      waitingDirectory = entries[0];
+      break;
+    }
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
+  assert.ok(waitingDirectory, 'the waiting child wrote a scratch file');
+
+  const concurrent = await fetch(`${baseUrl}/v1/runtime/jobs`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ contractVersion, prompt: 'Return a concurrent response', sessionId: 'concurrent' }),
+  }).then((response) => response.json()) as { jobId: string };
+  assert.equal((await pollJob(baseUrl, concurrent.jobId)).job.status, 'succeeded');
+  assert.deepEqual(await scratchEntries(), [waitingDirectory]);
 
   const canceled = await fetch(`${baseUrl}/v1/runtime/jobs/${waiting.jobId}/cancel`, { method: 'POST' })
     .then((response) => response.json()) as { job: { status: string; error: { code: string } } };
   assert.equal(canceled.job.status, 'canceled');
   assert.equal(canceled.job.error.code, 'RUNTIME_JOB_CANCELED');
 
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  const cancelCleanupDeadline = Date.now() + 8_000;
+  while ((await scratchEntries()).length && Date.now() < cancelCleanupDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.deepEqual(await scratchEntries(), []);
   const afterCancel = await fetch(`${baseUrl}/v1/runtime/jobs/${waiting.jobId}`)
     .then((response) => response.json()) as { job: { status: string } };
   assert.equal(afterCancel.job.status, 'canceled');
@@ -289,6 +330,7 @@ console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_messag
     const result = await pollJob(baseUrl, timed.jobId) as { job: { status: string; error: { message: string } } };
     assert.equal(result.job.status, 'failed');
     assert.match(result.job.error.message, new RegExp(expected));
+    assert.deepEqual(await scratchEntries(), []);
   }
 
   const stopped = new Promise<void>(resolve => server!.once('exit', () => resolve()));

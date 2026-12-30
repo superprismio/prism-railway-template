@@ -1,3 +1,4 @@
+import os from 'node:os';
 import path from 'node:path';
 
 function readBooleanEnv(name: string, fallback: boolean) {
@@ -26,6 +27,13 @@ function readOptionalNumberEnv(name: string) {
 }
 
 const workspaceRoot = path.resolve(process.cwd());
+const volumeMountPath = process.env.RAILWAY_VOLUME_MOUNT_PATH?.trim();
+const runtimeScratchRoot = path.resolve(
+  process.env.CODEX_RUNTIME_SCRATCH_ROOT?.trim()
+  || (volumeMountPath
+    ? path.join(volumeMountPath, 'runtime-tmp')
+    : path.join(os.tmpdir(), `prism-codex-runtime-${process.getuid?.() ?? 'local'}`)),
+);
 
 export const config = {
   codexBinary: process.env.CODEX_BIN?.trim() || 'codex',
@@ -56,10 +64,11 @@ export const config = {
     process.env.TARGET_REPO_GITHUB_TOKEN?.trim()
     || process.env.GITHUB_TOKEN?.trim()
     || null,
+  runtimeScratchRoot,
   targetWorkspaceRoot:
     process.env.CODEX_TARGET_WORKSPACE_ROOT?.trim()
-    || (process.env.RAILWAY_VOLUME_MOUNT_PATH?.trim()
-      ? path.resolve(process.env.RAILWAY_VOLUME_MOUNT_PATH.trim(), 'workspaces')
+    || (volumeMountPath
+      ? path.resolve(volumeMountPath, 'workspaces')
       : path.resolve(workspaceRoot, '.codex-target-workspaces')),
   prismSkillCacheTtlMs: readNumberEnv('PRISM_SKILL_CACHE_TTL_MS', 300_000),
   prismGatewayEnabled: readBooleanEnv('PRISM_GATEWAY_ENABLED', false),

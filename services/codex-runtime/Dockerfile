@@ -12,6 +12,8 @@ RUN npm ci
 
 # Install Playwright's pinned Chromium build and its Debian runtime libraries so
 # Codex jobs can run reliable browser automation without mutating a live deploy.
+# Preserve the browser install location when jobs use a private XDG cache.
+ENV PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright
 RUN npx playwright install --with-deps chromium \
   && node -e "const { chromium } = require('playwright'); const fs = require('node:fs'); if (!fs.existsSync(chromium.executablePath())) process.exit(1)"
 
