@@ -83,8 +83,9 @@ with `CODEX_RUNTIME_SCRATCH_ROOT` to override it.
 Runtime removes scratch when each attempt ends. Startup and periodic maintenance
 remove abandoned Runtime attempt directories older than 24 hours or the maximum
 job duration plus one hour, whichever is longer. The `scratch usage` log reports
-sampled directory entry counts and free space every 15 minutes, with a warning
-below 10% filesystem space or inodes. Explicit writes to absolute paths can bypass
+sampled directory entry counts and free space for each observed filesystem every
+15 minutes. It warns when a directory sample reaches its limit or a filesystem
+is below 10% free space or inodes. Explicit writes to absolute paths can bypass
 scratch, so the log also samples the system temp, default workspace, and home cache
 directories.
 

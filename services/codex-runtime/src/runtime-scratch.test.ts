@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { sweepStaleScratch, withRuntimeScratch } from './runtime-scratch.js';
+import { inspectScratchStorage, sweepStaleScratch, withRuntimeScratch } from './runtime-scratch.js';
 
 test('scratch maintenance skips active attempts, fresh directories, symlinks, and unrelated entries', async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'prism-scratch-test-'));
@@ -47,4 +47,33 @@ test('scratch rejects a symlink configured as the root', async (t) => {
     code: 'RUNTIME_SCRATCH_ROOT_UNSAFE',
   });
   assert.deepEqual(await fs.readdir(outside), []);
+});
+
+test('storage monitoring deduplicates filesystems and identifies capped directory samples', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'prism-scratch-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const scratch = path.join(root, 'scratch');
+  const temp = path.join(root, 'temp');
+  await fs.mkdir(scratch);
+  await fs.mkdir(temp);
+  await fs.writeFile(path.join(temp, 'one'), '');
+  await fs.writeFile(path.join(temp, 'two'), '');
+  await fs.writeFile(path.join(temp, 'three'), '');
+
+  // /dev/shm is a separate tmpfs in the Linux Runtime image.
+  const otherMount = await fs.stat('/dev/shm').catch(() => null);
+  const scratchMount = await fs.stat(scratch);
+  const distinctMount = otherMount && otherMount.dev !== scratchMount.dev;
+  const storage = await inspectScratchStorage({
+    scratch,
+    temp,
+    ...(distinctMount ? { other: '/dev/shm' } : {}),
+  }, 2);
+  assert.equal(storage.filesystems.length, distinctMount ? 2 : 1);
+  assert.deepEqual(storage.filesystems[0].locations, ['scratch', 'temp']);
+  if (distinctMount) assert.deepEqual(storage.filesystems[1].locations, ['other']);
+  assert.ok(storage.filesystems.every((entry) => entry.freeBytes >= 0));
+  assert.deepEqual(storage.samples.temp, { entries: 2, capped: true });
+  assert.ok(storage.cappedLocations.includes('temp'));
+  assert.ok(!storage.cappedLocations.includes('scratch'));
 });

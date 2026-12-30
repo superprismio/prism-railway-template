@@ -78,7 +78,7 @@ export async function sweepStaleScratch(root: string, staleBefore: number) {
   return removed;
 }
 
-async function sampleEntries(directory: string) {
+async function sampleEntries(directory: string, limit: number) {
   let entries = 0;
   let capped = false;
   async function visit(candidate: string, depth: number) {
@@ -89,19 +89,48 @@ async function sampleEntries(directory: string) {
     if (!stream) return;
     for await (const entry of stream) {
       entries += 1;
-      if (entries >= maxSampleEntries) {
+      if (entries >= limit) {
         capped = true;
         return;
       }
       if (entry.isDirectory()) {
         if (depth < maxSampleDepth) await visit(path.join(candidate, entry.name), depth + 1);
         else capped = true;
-        if (entries >= maxSampleEntries) return;
+        if (entries >= limit) return;
       }
     }
   }
   await visit(directory, 0);
   return { entries, capped };
+}
+
+export async function inspectScratchStorage(paths: Record<string, string>, sampleLimit = maxSampleEntries) {
+  const samples: Record<string, Awaited<ReturnType<typeof sampleEntries>>> = {};
+  const filesystems = new Map<number, { locations: string[]; freeBytes: number; low: boolean }>();
+  for (const [name, directory] of Object.entries(paths)) {
+    const stat = await fs.stat(directory).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!stat) continue;
+    samples[name] = await sampleEntries(directory, sampleLimit);
+    const existing = filesystems.get(stat.dev);
+    if (existing) {
+      existing.locations.push(name);
+      continue;
+    }
+    const space = await fs.statfs(directory);
+    filesystems.set(stat.dev, {
+      locations: [name],
+      freeBytes: space.bavail * space.bsize,
+      low: space.bavail < space.blocks * 0.1 || (space.files > 0 && space.ffree < space.files * 0.1),
+    });
+  }
+  return {
+    samples,
+    filesystems: [...filesystems.values()],
+    cappedLocations: Object.keys(samples).filter((name) => samples[name].capped),
+  };
 }
 
 export function startRuntimeScratchMaintenance() {
@@ -114,19 +143,21 @@ export function startRuntimeScratchMaintenance() {
     running = true;
     try {
       const removed = await sweepStaleScratch(root, Date.now() - staleAge);
-      const [scratch, temp, workspace, homeCache, npmCache, fsStats] = await Promise.all([
-        sampleEntries(root),
-        sampleEntries(os.tmpdir()),
-        sampleEntries(config.codexWorkspaceRoot),
-        sampleEntries(path.join(os.homedir(), '.cache')),
-        sampleEntries(path.join(os.homedir(), '.npm')),
-        fs.statfs(root),
-      ]);
-      const freeBytes = fsStats.bavail * fsStats.bsize;
-      const scratchStats = { scratch, temp, workspace, homeCache, npmCache, removed, active: activeAttempts.size, freeBytes };
-      console.log('[codex-runtime] scratch usage', JSON.stringify(scratchStats));
-      if (fsStats.bavail < fsStats.blocks * 0.1 || (fsStats.files > 0 && fsStats.ffree < fsStats.files * 0.1)) {
-        console.warn('[codex-runtime] scratch filesystem is below 10% free space or inodes');
+      const storage = await inspectScratchStorage({
+        scratch: root,
+        temp: os.tmpdir(),
+        workspace: config.codexWorkspaceRoot,
+        homeCache: path.join(os.homedir(), '.cache'),
+        npmCache: path.join(os.homedir(), '.npm'),
+      });
+      console.log('[codex-runtime] scratch usage', JSON.stringify({ ...storage, removed, active: activeAttempts.size }));
+      if (storage.cappedLocations.length) {
+        console.warn('[codex-runtime] scratch file count sample capped', storage.cappedLocations.join(', '));
+      }
+      for (const filesystem of storage.filesystems) {
+        if (filesystem.low) {
+          console.warn('[codex-runtime] scratch filesystem is below 10% free space or inodes', filesystem.locations.join(', '));
+        }
       }
     } catch (error) {
       warn('maintenance', error);
