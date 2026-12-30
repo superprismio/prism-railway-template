@@ -8,6 +8,7 @@ import { config } from './config.js';
 import { JobReceipts } from './job-receipts.js';
 import { generateCodexCliReply } from './codex-runtime.js';
 import { listPrismSkills } from './prism-skills.js';
+import { startRuntimeScratchMaintenance } from './runtime-scratch.js';
 import { gatewayClient } from './runtime-gateway.js';
 import { modelTier, modelTiers, type ModelTier, type ReasoningEffort } from './model-tier.js';
 
@@ -688,6 +689,7 @@ app.use((error: unknown, _request: Request, response: Response, next: NextFuncti
   next(error);
 });
 
+startRuntimeScratchMaintenance();
 app.listen(config.port, '0.0.0.0', () => {
   console.log(`codex-runtime listening on ${config.port}`);
 });

@@ -24,6 +24,7 @@ Recommended env:
 - `CODEX_IMAGE_GENERATION_ENABLED=true`
 - `CODEX_WORKSPACE_ROOT=/app`
 - `CODEX_TARGET_WORKSPACE_ROOT=/data/workspaces`
+- `CODEX_RUNTIME_SCRATCH_ROOT=<optional override>`
 - `CODEX_MODEL=<optional>`
 - `CODEX_MODEL_ECONOMY=<required when the economy tier is used>`
 - `CODEX_MODEL_STANDARD=<optional; falls back to CODEX_MODEL or the CLI default>`
@@ -71,6 +72,22 @@ skill metadata and loads the complete `SKILL.md`, scripts, and references only
 when it selects a matching skill. Deterministic calls with
 `metadata.skillSelectionMode="exact"` expose only their explicitly selected
 hosted skills. Read-only utility calls expose no hosted operational skills.
+
+Each Codex attempt gets fresh scratch space for its temporary files, skill home,
+output, and caches. Use `$TMPDIR` for disposable work and publish any artifacts
+needed after the attempt. Scratch defaults to `runtime-tmp` beneath Railway's
+mounted volume (normally `/data/runtime-tmp`), or a dedicated directory beneath
+the system temp directory on other installs. Configure a Runtime-owned directory
+with `CODEX_RUNTIME_SCRATCH_ROOT` to override it.
+
+Runtime removes scratch when each attempt ends. Startup and periodic maintenance
+remove abandoned Runtime attempt directories older than 24 hours or the maximum
+job duration plus one hour, whichever is longer. The `scratch usage` log reports
+sampled directory entry counts and free space for each observed filesystem every
+15 minutes. It warns when a directory sample reaches its limit or a filesystem
+is below 10% free space or inodes. Explicit writes to absolute paths can bypass
+scratch, so the log also samples the system temp, default workspace, and home cache
+directories.
 
 Railway notes:
 
